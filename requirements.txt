@@ -1,5 +1,7 @@
 streamlit
+huggingface_hub
 g4f
 pandas
 pillow
 pytesseract
+ddgs
