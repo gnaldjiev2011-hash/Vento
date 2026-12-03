@@ -30,13 +30,9 @@ except ImportError:
     except ImportError:
         DDGS_AVAILABLE = False
 
-try:
-    import pytesseract
-
-    OCR_AVAILABLE = True
-except ImportError:
-    OCR_AVAILABLE = False
-
+# =========================================================
+# КОНФИГУРАЦИЯ НА СТРАНИЦАТА И БАЗОВИ НАСТРОЙКИ
+# =========================================================
 st.set_page_config(
     page_title="Училищен AI Асистент",
     page_icon="🎓",
@@ -44,7 +40,7 @@ st.set_page_config(
 )
 
 st.title("🎓 Училищен AI Асистент")
-st.caption("Deep Analysis • Проверка на домашни • Снимки и скрийншотове")
+st.caption("Deep Analysis • Проверка на домашни • Директно четене на снимки")
 
 if not (HF_AVAILABLE or G4F_AVAILABLE):
     st.error(
@@ -76,6 +72,9 @@ BLOCK_PHRASES = [
     "forbidden",
 ]
 
+# =========================================================
+# СТРАНИЧНО МЕНЮ (SIDEBAR)
+# =========================================================
 with st.sidebar:
     st.header("⚙️ Настройки на модела")
     engine_mode = st.selectbox(
@@ -100,8 +99,8 @@ with st.sidebar:
         help="При автоматичен режим системата сама превключва при грешка или лимит.",
     )
     vision_model = st.selectbox(
-        "Модел за снимки и скрийншотове:",
-        ["Qwen/Qwen2.5-VL-7B-Instruct", "gpt-4o", "gpt-4.1", "auto"],
+        "Модел за директно четене на снимки:",
+        ["gpt-4o", "gpt-4.1", "Qwen/Qwen2.5-VL-7B-Instruct", "auto"],
         index=0,
     )
     auto_bg_fix = st.toggle(
@@ -111,12 +110,14 @@ with st.sidebar:
     )
     show_animations = st.toggle("✨ Малки анимации", value=True)
     st.divider()
-    st.info(
-        "Работи без API ключ и без Ollama чрез резервни публични endpoints и OCR."
-    )
+    st.info("Чете качените снимки и скрийншотове директно без извличане на текст.")
 
 
+# =========================================================
+# ПОМОЩНИ ФУНКЦИИ ЗА ПРОВЕРКА, ЕЗИК И DEEP ANALYSIS
+# =========================================================
 def is_blocked_or_empty(text: str) -> bool:
+    """Проверява дали текстът е празен или съдържа съобщение за регистрация/лимит."""
     if not text or not text.strip():
         return True
     lower = text.lower()
@@ -124,6 +125,7 @@ def is_blocked_or_empty(text: str) -> bool:
 
 
 def looks_russian(text: str) -> bool:
+    """Засича дали в текста има характерни руски букви или думи."""
     if not text:
         return False
     russian_chars = re.findall(r"[ыэёъЫЭЁЪ]", text)
@@ -154,6 +156,7 @@ def parse_deep_analysis(response_text: str):
 
 
 def _prepare_messages(messages: list[dict]) -> list[dict]:
+    """Подготвя списъка от съобщения с твърдо правило за български език."""
     prepared = [{"role": "system", "content": BULGARIAN_SYSTEM_RULE}]
     for msg in messages:
         if msg.get("role") == "system":
@@ -162,15 +165,35 @@ def _prepare_messages(messages: list[dict]) -> list[dict]:
 
     if prepared and prepared[-1]["role"] == "user":
         last_user = prepared[-1]
-        if isinstance(last_user["content"], str):
+        content = last_user.get("content")
+        if isinstance(content, str):
             prepared[-1] = {
                 "role": "user",
-                "content": f"{last_user['content']}\n\n(Отговори задължително само на български език.)",
+                "content": f"{content}\n\n(Отговори задължително само на български език.)",
             }
+        elif isinstance(content, list):
+            updated_parts = []
+            added_bg_note = False
+            for part in content:
+                if part.get("type") == "text" and not added_bg_note:
+                    updated_parts.append(
+                        {
+                            "type": "text",
+                            "text": f"{part['text']}\n\n(Отговори задължително само на български език.)",
+                        }
+                    )
+                    added_bg_note = True
+                else:
+                    updated_parts.append(part)
+            prepared[-1] = {"role": "user", "content": updated_parts}
     return prepared
 
 
+# =========================================================
+# ФУНКЦИИ ЗА ЗАЯВКИ КЪМ ДОСТАВЧИЦИТЕ (HF, G4F, DDGS)
+# =========================================================
 def _call_hf(prepared_messages: list[dict], preferred_model: str) -> str:
+    """Изпраща заявка към Hugging Face InferenceClient."""
     if not hf_client:
         return ""
     hf_models = [
@@ -196,6 +219,7 @@ def _call_hf(prepared_messages: list[dict], preferred_model: str) -> str:
 
 
 def _call_g4f(prepared_messages: list[dict], preferred_model: str) -> str:
+    """Изпраща заявка към g4f Client."""
     if not g4f_client:
         return ""
     g4f_models = [
@@ -221,22 +245,31 @@ def _call_g4f(prepared_messages: list[dict], preferred_model: str) -> str:
 
 
 def _call_ddg_fallback(prepared_messages: list[dict]) -> str:
-    """Резервен източник при пълна блокировка на AI endpoints."""
+    """Резервен източник за текстови справки при пълна блокировка на AI endpoints."""
     if not DDGS_AVAILABLE:
         return ""
     last_user_text = ""
     for msg in reversed(prepared_messages):
-        if msg.get("role") == "user" and isinstance(msg.get("content"), str):
-            last_user_text = msg["content"].replace(
-                "(Отговори задължително само на български език.)", ""
-            ).strip()
-            break
+        if msg.get("role") == "user":
+            c = msg.get("content")
+            if isinstance(c, str):
+                last_user_text = c.replace(
+                    "(Отговори задължително само на български език.)", ""
+                ).strip()
+                break
+            elif isinstance(c, list):
+                for part in c:
+                    if part.get("type") == "text":
+                        last_user_text = part["text"].replace(
+                            "(Отговори задължително само на български език.)", ""
+                        ).strip()
+                        break
+                break
     if not last_user_text:
         return ""
 
-    query = last_user_text[:180]
     try:
-        results = list(DDGS().text(query, max_results=4))
+        results = list(DDGS().text(last_user_text[:180], max_results=4))
         if not results:
             return ""
         snippets = "\n".join(
@@ -255,6 +288,7 @@ def _call_ddg_fallback(prepared_messages: list[dict]) -> str:
 
 
 def enforce_bulgarian(text: str) -> str:
+    """Ако моделът е върнал текст с руски признаци, го пренаписва на български."""
     if not auto_bg_fix or not looks_russian(text):
         return text
 
@@ -275,6 +309,7 @@ def enforce_bulgarian(text: str) -> str:
 
 
 def ask_assistant(messages: list[dict], selected_model: str | None = None) -> str:
+    """Основна функция за текстови отговори и Deep Analysis с резервни доставчици."""
     target_model = selected_model or model_name
     prepared = _prepare_messages(messages)
 
@@ -298,22 +333,20 @@ def ask_assistant(messages: list[dict], selected_model: str | None = None) -> st
     return enforce_bulgarian(result)
 
 
-def extract_text_from_image(
-    uploaded_file, prompt_instruction: str, fallback_lang: str = "bul+eng"
-) -> str:
-    """Извлича текст от снимка или скрийншот чрез vision endpoint и/или OCR."""
+def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
+    """Изпраща снимката директно към модела за четене и анализ без междинно извличане на текст."""
     image_bytes = uploaded_file.getvalue()
     pil_image = Image.open(io.BytesIO(image_bytes))
 
-    # 1. Опит през g4f vision
+    v_candidates = [
+        vision_model if "/" not in vision_model else "gpt-4o",
+        "gpt-4o",
+        "gpt-4.1",
+        "auto",
+    ]
+
     if g4f_client:
-        v_models = [
-            vision_model if "/" not in vision_model else "gpt-4o",
-            "gpt-4o",
-            "gpt-4.1",
-            "auto",
-        ]
-        for vm in list(dict.fromkeys(v_models)):
+        for vm in list(dict.fromkeys(v_candidates)):
             try:
                 response = g4f_client.chat.completions.create(
                     model=vm,
@@ -322,7 +355,10 @@ def extract_text_from_image(
                         {
                             "role": "user",
                             "content": [
-                                {"type": "text", "text": prompt_instruction},
+                                {
+                                    "type": "text",
+                                    "text": f"{prompt_instruction}\n\n(Отговори задължително само на български език.)",
+                                },
                                 {"type": "image_url", "image_url": {"url": pil_image}},
                             ],
                         },
@@ -335,23 +371,52 @@ def extract_text_from_image(
             except Exception:
                 continue
 
-    # 2. Резервен вариант: локален/сървърен OCR чрез pytesseract
-    if OCR_AVAILABLE:
+    return (
+        "Не успях да прочета снимката директно в момента (доставчикът за изображения върна грешка или лимит). "
+        "Смени модела за директно четене на снимки от менюто вляво (например на `gpt-4.1` или `auto`) и опитай пак."
+    )
+
+
+def parse_students_from_text(raw_text: str) -> pd.DataFrame:
+    """Парсира текст във формат 'Номер - Име - Оценка' в DataFrame."""
+    parsed_rows = []
+    for idx, line in enumerate(raw_text.strip().splitlines(), start=1):
+        clean_line = line.strip()
+        if not clean_line:
+            continue
+
+        parts = [p.strip() for p in clean_line.split("-")]
+        if len(parts) < 3:
+            st.warning(f"Ред {idx} е пропуснат (невалиден формат): `{clean_line}`")
+            continue
+
+        num_digits = re.sub(r"\D", "", parts[0])
+        student_name = " - ".join(parts[1:-1]).strip()
+        grade_raw = parts[-1].replace(",", ".").strip()
+
+        if not num_digits or not student_name:
+            st.error(f"Липсва номер или име на ред {idx}: `{clean_line}`")
+            continue
+
         try:
-            ocr_text = pytesseract.image_to_string(pil_image, lang=fallback_lang).strip()
-            if ocr_text:
-                return ocr_text
-        except Exception:
-            try:
-                ocr_text = pytesseract.image_to_string(pil_image).strip()
-                if ocr_text:
-                    return ocr_text
-            except Exception:
-                pass
+            student_num = int(num_digits)
+            grade_val = float(grade_raw)
+            parsed_rows.append(
+                {
+                    "Номер": student_num,
+                    "Име на ученика": student_name,
+                    "Оценка": grade_val,
+                }
+            )
+        except ValueError:
+            st.error(f"Невалидна оценка на ред {idx}: `{clean_line}`")
 
-    return ""
+    return pd.DataFrame(parsed_rows) if parsed_rows else pd.DataFrame()
 
 
+# =========================================================
+# ОСНОВНИ РАЗДЕЛИ (TABS)
+# =========================================================
 tab1, tab2, tab3 = st.tabs(
     [
         "🧠 Deep Analysis Чатбот",
@@ -392,7 +457,9 @@ with tab1:
 
             raw_output = ask_assistant(payload, model_name)
             thinking, final_text = parse_deep_analysis(raw_output)
-            status.update(label="✅ Анализът е готов!", state="complete", expanded=False)
+            status.update(
+                label="✅ Анализът е готов!", state="complete", expanded=False
+            )
 
             if thinking:
                 with st.expander(
@@ -410,7 +477,7 @@ with tab1:
             )
 
 # =========================================================
-# 2. ПРОВЕРКА НА ДОВЪРШЕНА ДОМАШНА РАБОТА (ТЕКСТ ИЛИ СНИМКА)
+# 2. ПРОВЕРКА НА ДОВЪРШЕНА ДОМАШНА РАБОТА (ДИРЕКТНО ЧЕТЕНЕ НА СНИМКА ИЛИ ТЕКСТ)
 # =========================================================
 with tab2:
     st.subheader("Проверка на довършена домашна работа")
@@ -425,58 +492,44 @@ with tab2:
             height=130,
             placeholder="Постави условието на задачата или темата...",
         )
-        hw_image = st.file_uploader(
-            "📸 Или качи снимка на довършената домашна работа:",
-            type=["png", "jpg", "jpeg", "webp"],
-        )
-        if hw_image is not None:
-            st.image(
-                hw_image,
-                caption="Качена снимка на домашната работа",
-                use_container_width=True,
-            )
-            if st.button("📥 Извлечи текст от снимката"):
-                with st.spinner("Разчитам снимката на домашната работа..."):
-                    extracted_hw = extract_text_from_image(
-                        hw_image,
-                        "Препиши точно и пълно целия текст и решения от тази снимка на ученическа домашна работа на български език.",
-                    )
-                if extracted_hw:
-                    st.session_state["hw_text_input"] = extracted_hw
-                    if show_animations:
-                        st.toast("Текстът от снимката е импортиран!", icon="📸")
-                else:
-                    st.warning(
-                        "Не успях да извлека текст автоматично. Можеш да го въведеш ръчно вдясно."
-                    )
-
     with col_right:
-        if "hw_text_input" not in st.session_state:
-            st.session_state["hw_text_input"] = ""
-
         completed_homework = st.text_area(
-            "Довършена домашна работа на ученика:",
-            key="hw_text_input",
-            height=290,
-            placeholder="Постави тук готовото решение или текст на ученика (или го импортирай от снимка вляво)...",
+            "Довършена домашна работа на ученика (текст):",
+            height=210,
+            placeholder="Постави тук готовото решение или текст на ученика...",
+        )
+
+    hw_image = st.file_uploader(
+        "📸 Качи снимка на довършената домашна работа (моделът ще я прочете директно):",
+        type=["png", "jpg", "jpeg", "webp"],
+    )
+    if hw_image is not None:
+        st.image(
+            hw_image,
+            caption="Качена снимка на домашната работа",
+            use_container_width=True,
         )
 
     if st.button("Провери довършената работа", type="primary"):
-        if not completed_homework.strip():
+        if hw_image is None and not completed_homework.strip():
             st.warning(
-                "Моля, въведи довършената домашна работа или качи снимка и извлечи текста."
+                "Моля, въведи довършената домашна работа или качи снимка на домашната."
             )
         else:
             status = st.status("📝 Проверявам довършената работа...", expanded=True)
-            status.write("Сверявам отговорите с условието и търся пропуски...")
+            status.write("Четa и сверявам отговорите с условието...")
 
-            review_prompt = f"""
+            extra_hw_block = (
+                f'Допълнителен текст от ученика: "{completed_homework.strip()}"'
+                if completed_homework.strip()
+                else ""
+            )
+
+            instructions_text = f"""
             Провери обстойно следната ДОВЪРШЕНА домашна работа на български език.
             Предмет: {school_subject.strip() or "Не е посочен"}
             Условие / критерии: {assignment_prompt.strip() or "Не е посочено конкретно условие"}
-
-            Довършена работа на ученика:
-            \"\"\"{completed_homework.strip()}\"\"\"
+            {extra_hw_block}
 
             Структурирай проверката ясно на български език:
             1. **Оценка на изпълнението** (доколко е пълна и довършена работата спрямо условието).
@@ -485,11 +538,17 @@ with tab2:
             4. **Предложение за оценка** (по скалата от 2 до 6 с кратка мотивировка).
             """
 
-            raw_review = ask_assistant(
-                [{"role": "user", "content": review_prompt}], model_name
-            )
+            if hw_image is not None:
+                raw_review = read_image_directly(hw_image, instructions_text)
+            else:
+                raw_review = ask_assistant(
+                    [{"role": "user", "content": instructions_text}], model_name
+                )
+
             thinking, review_text = parse_deep_analysis(raw_review)
-            status.update(label="✅ Проверката приключи!", state="complete", expanded=False)
+            status.update(
+                label="✅ Проверката приключи!", state="complete", expanded=False
+            )
 
             if show_animations:
                 st.toast("Домашната работа е проверена!", icon="🎓")
@@ -500,13 +559,13 @@ with tab2:
             st.markdown(review_text)
 
 # =========================================================
-# 3. ПОДРЕЖДАНЕ НА УЧЕНИЦИ ПО ОЦЕНКИ И НОМЕР (ТЕКСТ ИЛИ СКРИЙНШОТ)
+# 3. ПОДРЕЖДАНЕ НА УЧЕНИЦИ ПО ОЦЕНКИ И НОМЕР (ДИРЕКТНО ЧЕТЕНЕ НА СКРИЙНШОТ ИЛИ ТЕКСТ)
 # =========================================================
 with tab3:
     st.subheader("Подреждане на ученици по оценки и номер")
     st.markdown(
-        "Качи скрийншот от учителския дневник/таблица или въведи данните във формат: "
-        "**`Номер - Име и фамилия - Оценка`**"
+        "Качи скрийншот с ученици и оценки за **директно четене и подреждане**, "
+        "или въведи текст във формат: **`Номер - Име и фамилия - Оценка`**"
     )
 
     screenshot_file = st.file_uploader(
@@ -520,23 +579,39 @@ with tab3:
             caption="Качен скрийншот с оценки",
             use_container_width=True,
         )
-        if st.button("📥 Импортирай учениците от скрийншота"):
-            with st.spinner("Разчитам скрийншота и подготвям списъка..."):
-                imported_lines = extract_text_from_image(
-                    screenshot_file,
-                    "Извлечи от този скрийншот списъка с ученици и оценки. "
-                    "Върни само редове на български език във формат: Номер - Име и фамилия - Оценка "
-                    "(например: 1 - Иван Петров - 5.50). Без излишен текст и обяснения.",
-                )
-            if imported_lines:
-                st.session_state["students_raw_text"] = imported_lines
-                if show_animations:
-                    st.toast("Данните от скрийншота са импортирани!", icon="📊")
-                st.rerun()
-            else:
-                st.warning(
-                    "Не успях да разпозная редове от скрийншота. Провери качеството на изображението или попълни полето ръчно."
-                )
+        if st.button("Прочети и подреди от скрийншота", type="primary"):
+            status = st.status("📊 Четa скрийншота с оценки...", expanded=True)
+            status.write(
+                "Разпознавам учениците, номерата и оценките директно от изображението..."
+            )
+
+            screenshot_prompt = """
+            Прочети директно този скрийншот с ученици и оценки.
+            Направи пълна проверка и подреди учениците на български език в три ясни раздела:
+            1. **От най-висока към най-ниска оценка**
+            2. **От най-ниска към най-висока оценка**
+            3. **По номер на ученика (с името на ученика)**
+
+            Ако има неясноти в картинката, отбележи ги ясно.
+            """
+
+            raw_sorted = read_image_directly(screenshot_file, screenshot_prompt)
+            thinking, sorted_text = parse_deep_analysis(raw_sorted)
+            status.update(
+                label="✅ Скрийншотът е обработен!", state="complete", expanded=False
+            )
+
+            if show_animations:
+                st.balloons()
+                st.toast("Списъците от скрийншота са подредени!", icon="📊")
+
+            if thinking:
+                with st.expander("🔍 Deep Analysis при четене на скрийншота"):
+                    st.write(thinking)
+            st.markdown(sorted_text)
+
+    st.divider()
+    st.markdown("#### Алтернативно: ръчно подреждане от текст")
 
     default_students = """1 - Иван Петров - 5.50
 2 - Мария Георгиева - 6.00
@@ -544,56 +619,19 @@ with tab3:
 4 - Елена Стоянова - 5.75
 5 - Николай Колев - 3.50"""
 
-    if "students_raw_text" not in st.session_state:
-        st.session_state["students_raw_text"] = default_students
-
     students_input = st.text_area(
         "Данни за учениците:",
-        key="students_raw_text",
-        height=180,
+        value=default_students,
+        height=160,
     )
 
-    if st.button("Подреди списъците", type="primary"):
-        parsed_rows = []
-        for idx, line in enumerate(students_input.strip().splitlines(), start=1):
-            clean_line = line.strip()
-            if not clean_line:
-                continue
-
-            parts = [p.strip() for p in clean_line.split("-")]
-            if len(parts) < 3:
-                st.warning(
-                    f"Ред {idx} е пропуснат (невалиден формат): `{clean_line}`"
-                )
-                continue
-
-            num_digits = re.sub(r"\D", "", parts[0])
-            student_name = " - ".join(parts[1:-1]).strip()
-            grade_raw = parts[-1].replace(",", ".").strip()
-
-            if not num_digits or not student_name:
-                st.error(f"Липсва номер или име на ред {idx}: `{clean_line}`")
-                continue
-
-            try:
-                student_num = int(num_digits)
-                grade_val = float(grade_raw)
-                parsed_rows.append(
-                    {
-                        "Номер": student_num,
-                        "Име на ученика": student_name,
-                        "Оценка": grade_val,
-                    }
-                )
-            except ValueError:
-                st.error(f"Невалидна оценка на ред {idx}: `{clean_line}`")
-
-        if parsed_rows:
+    if st.button("Подреди списъците от текст"):
+        df = parse_students_from_text(students_input)
+        if not df.empty:
             if show_animations:
                 st.balloons()
                 st.toast("Списъците са подредени успешно!", icon="✅")
 
-            df = pd.DataFrame(parsed_rows)
             col1, col2, col3 = st.columns(3)
 
             with col1:
@@ -605,7 +643,9 @@ with tab3:
 
             with col2:
                 st.markdown("### 📈 От най-ниска към най-висока")
-                by_low = df.sort_values(by=["Оценка", "Номер"], ascending=[True, True])
+                by_low = df.sort_values(
+                    by=["Оценка", "Номер"], ascending=[True, True]
+                )
                 st.dataframe(by_low, hide_index=True, use_container_width=True)
 
             with col3:
@@ -613,5 +653,4 @@ with tab3:
                 by_num = df.sort_values(by="Номер", ascending=True)
                 st.dataframe(by_num, hide_index=True, use_container_width=True)
         else:
-            st.info("Няма валидни данни за подреждане.")
             st.info("Няма валидни данни за подреждане.")
