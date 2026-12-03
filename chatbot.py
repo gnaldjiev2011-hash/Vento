@@ -5,11 +5,30 @@ from PIL import Image
 import streamlit as st
 
 try:
-    from g4f.client import Client
+    from huggingface_hub import InferenceClient
+
+    HF_AVAILABLE = True
+except ImportError:
+    HF_AVAILABLE = False
+
+try:
+    from g4f.client import Client as G4FClient
 
     G4F_AVAILABLE = True
 except ImportError:
     G4F_AVAILABLE = False
+
+try:
+    from ddgs import DDGS
+
+    DDGS_AVAILABLE = True
+except ImportError:
+    try:
+        from duckduckgo_search import DDGS
+
+        DDGS_AVAILABLE = True
+    except ImportError:
+        DDGS_AVAILABLE = False
 
 try:
     import pytesseract
@@ -19,43 +38,71 @@ except ImportError:
     OCR_AVAILABLE = False
 
 st.set_page_config(
-    page_title="Училищен AI Асистент (g4f)",
+    page_title="Училищен AI Асистент",
     page_icon="🎓",
     layout="wide",
 )
 
-st.title("🎓 Училищен AI Асистент с `g4f`")
+st.title("🎓 Училищен AI Асистент")
 st.caption("Deep Analysis • Проверка на домашни • Снимки и скрийншотове")
 
-if not G4F_AVAILABLE:
+if not (HF_AVAILABLE or G4F_AVAILABLE):
     st.error(
-        "Липсва библиотеката `g4f`. Увери се, че `g4f` е записан във файла `requirements.txt` "
-        "и натисни **Reboot app** в Streamlit Cloud."
+        "Липсват библиотеките за връзка с модели. Добави `huggingface_hub` и `g4f` "
+        "във файла `requirements.txt` и натисни **Reboot app** в Streamlit Cloud."
     )
     st.stop()
 
-client = Client()
+hf_client = InferenceClient() if HF_AVAILABLE else None
+g4f_client = G4FClient() if G4F_AVAILABLE else None
 
 BULGARIAN_SYSTEM_RULE = (
-    "Ти си интелигентен асистент и винаги общуваш САМО на правилен книжовен български език. "
+    "Ти си интелигентен училищен асистент и винаги общуваш САМО на правилен книжовен български език. "
     "Никога не използвай руски език, руски думи или руски изрази — дори вътрешните ти "
     "разсъждения в <think>...</think> и крайният отговор трябва да бъдат изцяло на български. "
     "Винаги подразбирай и отговаряй на български език."
 )
 
+BLOCK_PHRASES = [
+    "регистрирайте се",
+    "sign up",
+    "register",
+    "log in",
+    "login",
+    "rate limit",
+    "too many requests",
+    "api key",
+    "unauthorized",
+    "forbidden",
+]
+
 with st.sidebar:
     st.header("⚙️ Настройки на модела")
+    engine_mode = st.selectbox(
+        "Основен метод (без API ключ):",
+        [
+            "Автоматичен (HF + g4f + резерв)",
+            "Hugging Face Inference",
+            "g4f (gpt4free)",
+        ],
+        index=0,
+    )
     model_name = st.selectbox(
         "Текстов / Deep Analysis модел:",
-        ["deepseek-r1", "deepseek-v3", "gpt-4o", "gpt-4.1", "auto"],
+        [
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            "Qwen/Qwen2.5-72B-Instruct",
+            "deepseek-r1",
+            "gpt-4o",
+            "auto",
+        ],
         index=0,
-        help="`deepseek-r1` е подходящ за Deep Analysis и разсъждения стъпка по стъпка.",
+        help="При автоматичен режим системата сама превключва при грешка или лимит.",
     )
     vision_model = st.selectbox(
         "Модел за снимки и скрийншотове:",
-        ["gpt-4o", "gpt-4.1", "auto"],
+        ["Qwen/Qwen2.5-VL-7B-Instruct", "gpt-4o", "gpt-4.1", "auto"],
         index=0,
-        help="Използва се при качване на снимка от ученик или скрийншот от учител.",
     )
     auto_bg_fix = st.toggle(
         "🇧🇬 Автоматичен контрол за български",
@@ -65,12 +112,18 @@ with st.sidebar:
     show_animations = st.toggle("✨ Малки анимации", value=True)
     st.divider()
     st.info(
-        "Файлът `requirements.txt` трябва да съдържа: `streamlit`, `g4f`, `pandas`, `pillow`, `pytesseract`."
+        "Работи без API ключ и без Ollama чрез резервни публични endpoints и OCR."
     )
 
 
+def is_blocked_or_empty(text: str) -> bool:
+    if not text or not text.strip():
+        return True
+    lower = text.lower()
+    return any(phrase in lower for phrase in BLOCK_PHRASES)
+
+
 def looks_russian(text: str) -> bool:
-    """Засича дали в текста има характерни руски букви или думи."""
     if not text:
         return False
     russian_chars = re.findall(r"[ыэёъЫЭЁЪ]", text)
@@ -79,33 +132,6 @@ def looks_russian(text: str) -> bool:
         text.lower(),
     )
     return len(russian_chars) >= 2 or len(russian_words) >= 2
-
-
-def enforce_bulgarian(text: str, selected_model: str) -> str:
-    """Ако моделът е върнал текст на руски, го пренаписва на чист български език."""
-    if not auto_bg_fix or not looks_russian(text):
-        return text
-
-    fix_messages = [
-        {
-            "role": "system",
-            "content": (
-                "Преведи и пренапиши следния текст на 100% чист, естествен и правилен български език. "
-                "Премахни напълно всякакви русизми и руски думи. Запази структурата и смисъла."
-            ),
-        },
-        {"role": "user", "content": text},
-    ]
-    try:
-        resp = client.chat.completions.create(
-            model=selected_model,
-            messages=fix_messages,
-            web_search=False,
-        )
-        cleaned = (resp.choices[0].message.content or "").strip()
-        return cleaned if cleaned else text
-    except Exception:
-        return text
 
 
 def parse_deep_analysis(response_text: str):
@@ -127,80 +153,201 @@ def parse_deep_analysis(response_text: str):
     return None, response_text
 
 
-def run_g4f_chat(messages: list[dict], selected_model: str | None = None) -> str:
-    """Изпраща заявка към g4f Client с приоритет за български език."""
-    target_model = selected_model or model_name
-
-    prepared_messages = [{"role": "system", "content": BULGARIAN_SYSTEM_RULE}]
+def _prepare_messages(messages: list[dict]) -> list[dict]:
+    prepared = [{"role": "system", "content": BULGARIAN_SYSTEM_RULE}]
     for msg in messages:
         if msg.get("role") == "system":
             continue
-        prepared_messages.append(msg)
+        prepared.append(msg)
 
-    if prepared_messages and prepared_messages[-1]["role"] == "user":
-        last_user = prepared_messages[-1]
+    if prepared and prepared[-1]["role"] == "user":
+        last_user = prepared[-1]
         if isinstance(last_user["content"], str):
-            prepared_messages[-1] = {
+            prepared[-1] = {
                 "role": "user",
                 "content": f"{last_user['content']}\n\n(Отговори задължително само на български език.)",
             }
+    return prepared
 
+
+def _call_hf(prepared_messages: list[dict], preferred_model: str) -> str:
+    if not hf_client:
+        return ""
+    hf_models = [
+        preferred_model if "/" in preferred_model else "Qwen/Qwen2.5-72B-Instruct",
+        "Qwen/Qwen2.5-72B-Instruct",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+        "meta-llama/Llama-3.3-70B-Instruct",
+    ]
+    for m in list(dict.fromkeys(hf_models)):
+        try:
+            completion = hf_client.chat.completions.create(
+                model=m,
+                messages=prepared_messages,
+                max_tokens=1500,
+                temperature=0.4,
+            )
+            content = (completion.choices[0].message.content or "").strip()
+            if not is_blocked_or_empty(content):
+                return content
+        except Exception:
+            continue
+    return ""
+
+
+def _call_g4f(prepared_messages: list[dict], preferred_model: str) -> str:
+    if not g4f_client:
+        return ""
+    g4f_models = [
+        preferred_model if "/" not in preferred_model else "deepseek-r1",
+        "gpt-4o",
+        "deepseek-v3",
+        "gpt-4.1",
+        "auto",
+    ]
+    for m in list(dict.fromkeys(g4f_models)):
+        try:
+            response = g4f_client.chat.completions.create(
+                model=m,
+                messages=prepared_messages,
+                web_search=False,
+            )
+            content = (response.choices[0].message.content or "").strip()
+            if not is_blocked_or_empty(content):
+                return content
+        except Exception:
+            continue
+    return ""
+
+
+def _call_ddg_fallback(prepared_messages: list[dict]) -> str:
+    """Резервен източник при пълна блокировка на AI endpoints."""
+    if not DDGS_AVAILABLE:
+        return ""
+    last_user_text = ""
+    for msg in reversed(prepared_messages):
+        if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+            last_user_text = msg["content"].replace(
+                "(Отговори задължително само на български език.)", ""
+            ).strip()
+            break
+    if not last_user_text:
+        return ""
+
+    query = last_user_text[:180]
     try:
-        response = client.chat.completions.create(
-            model=target_model,
-            messages=prepared_messages,
-            web_search=False,
+        results = list(DDGS().text(query, max_results=4))
+        if not results:
+            return ""
+        snippets = "\n".join(
+            f"- **{r.get('title', 'Източник')}**: {r.get('body', '')}"
+            for r in results
+            if r.get("body")
         )
-        raw_text = response.choices[0].message.content or ""
-        return enforce_bulgarian(raw_text, target_model)
-    except Exception as exc:
+        if not snippets:
+            return ""
         return (
-            f"Грешка при заявката към `g4f` (`{target_model}`): {exc}\n\n"
-            "Смени модела в страничното меню (например на `gpt-4o` или `auto`) и опитай пак."
+            "⚠️ *Безплатните директни AI сървъри временно върнаха ограничение, затова давам справка от уеб източници:*\n\n"
+            f"{snippets}"
         )
+    except Exception:
+        return ""
+
+
+def enforce_bulgarian(text: str) -> str:
+    if not auto_bg_fix or not looks_russian(text):
+        return text
+
+    fix_msgs = [
+        {
+            "role": "system",
+            "content": (
+                "Преведи и пренапиши следния текст на 100% чист, естествен и правилен български език. "
+                "Премахни напълно всякакви русизми и руски думи. Запази структурата и смисъла."
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
+    fixed = _call_hf(fix_msgs, "Qwen/Qwen2.5-72B-Instruct") or _call_g4f(
+        fix_msgs, "gpt-4o"
+    )
+    return fixed if fixed else text
+
+
+def ask_assistant(messages: list[dict], selected_model: str | None = None) -> str:
+    target_model = selected_model or model_name
+    prepared = _prepare_messages(messages)
+
+    result = ""
+    if engine_mode == "Hugging Face Inference":
+        result = _call_hf(prepared, target_model) or _call_g4f(prepared, target_model)
+    elif engine_mode == "g4f (gpt4free)":
+        result = _call_g4f(prepared, target_model) or _call_hf(prepared, target_model)
+    else:
+        result = _call_hf(prepared, target_model) or _call_g4f(prepared, target_model)
+
+    if not result:
+        result = _call_ddg_fallback(prepared)
+
+    if not result:
+        return (
+            "Всички свободни публични endpoints в момента връщат временен лимит или изискват регистрация.\n\n"
+            "Пробвай отново след малко или смени режима/модела в страничното меню."
+        )
+
+    return enforce_bulgarian(result)
 
 
 def extract_text_from_image(
     uploaded_file, prompt_instruction: str, fallback_lang: str = "bul+eng"
 ) -> str:
-    """Извлича текст от качен файл (снимка на домашна или скрийншот с оценки)."""
+    """Извлича текст от снимка или скрийншот чрез vision endpoint и/или OCR."""
     image_bytes = uploaded_file.getvalue()
     pil_image = Image.open(io.BytesIO(image_bytes))
 
-    try:
-        response = client.chat.completions.create(
-            model=vision_model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": BULGARIAN_SYSTEM_RULE,
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt_instruction},
-                        {"type": "image_url", "image_url": {"url": pil_image}},
+    # 1. Опит през g4f vision
+    if g4f_client:
+        v_models = [
+            vision_model if "/" not in vision_model else "gpt-4o",
+            "gpt-4o",
+            "gpt-4.1",
+            "auto",
+        ]
+        for vm in list(dict.fromkeys(v_models)):
+            try:
+                response = g4f_client.chat.completions.create(
+                    model=vm,
+                    messages=[
+                        {"role": "system", "content": BULGARIAN_SYSTEM_RULE},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt_instruction},
+                                {"type": "image_url", "image_url": {"url": pil_image}},
+                            ],
+                        },
                     ],
-                },
-            ],
-            web_search=False,
-        )
-        content = (response.choices[0].message.content or "").strip()
-        if content:
-            return enforce_bulgarian(content, vision_model)
-    except Exception:
-        pass
+                    web_search=False,
+                )
+                content = (response.choices[0].message.content or "").strip()
+                if not is_blocked_or_empty(content):
+                    return enforce_bulgarian(content)
+            except Exception:
+                continue
 
+    # 2. Резервен вариант: локален/сървърен OCR чрез pytesseract
     if OCR_AVAILABLE:
         try:
-            ocr_text = pytesseract.image_to_string(pil_image, lang=fallback_lang)
-            return ocr_text.strip()
+            ocr_text = pytesseract.image_to_string(pil_image, lang=fallback_lang).strip()
+            if ocr_text:
+                return ocr_text
         except Exception:
             try:
-                ocr_text = pytesseract.image_to_string(pil_image)
-                return ocr_text.strip()
+                ocr_text = pytesseract.image_to_string(pil_image).strip()
+                if ocr_text:
+                    return ocr_text
             except Exception:
-                return ""
+                pass
 
     return ""
 
@@ -243,7 +390,7 @@ with tab1:
                 for m in st.session_state.chat_history
             ]
 
-            raw_output = run_g4f_chat(payload, model_name)
+            raw_output = ask_assistant(payload, model_name)
             thinking, final_text = parse_deep_analysis(raw_output)
             status.update(label="✅ Анализът е готов!", state="complete", expanded=False)
 
@@ -338,7 +485,9 @@ with tab2:
             4. **Предложение за оценка** (по скалата от 2 до 6 с кратка мотивировка).
             """
 
-            raw_review = run_g4f_chat([{"role": "user", "content": review_prompt}], model_name)
+            raw_review = ask_assistant(
+                [{"role": "user", "content": review_prompt}], model_name
+            )
             thinking, review_text = parse_deep_analysis(raw_review)
             status.update(label="✅ Проверката приключи!", state="complete", expanded=False)
 
@@ -464,4 +613,5 @@ with tab3:
                 by_num = df.sort_values(by="Номер", ascending=True)
                 st.dataframe(by_num, hide_index=True, use_container_width=True)
         else:
+            st.info("Няма валидни данни за подреждане.")
             st.info("Няма валидни данни за подреждане.")
