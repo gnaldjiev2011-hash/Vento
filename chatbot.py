@@ -4,7 +4,6 @@ import pandas as pd
 from PIL import Image
 import streamlit as st
 
-# Безопасно импортиране на g4f с ясно съобщение при липсващ пакет
 try:
     from g4f.client import Client
 
@@ -30,12 +29,19 @@ st.caption("Deep Analysis • Проверка на домашни • Сним�
 
 if not G4F_AVAILABLE:
     st.error(
-        "Липсва библиотеката `g4f`. Добави `g4f` във файла `requirements.txt` "
+        "Липсва библиотеката `g4f`. Увери се, че `g4f` е записан във файла `requirements.txt` "
         "и натисни **Reboot app** в Streamlit Cloud."
     )
     st.stop()
 
 client = Client()
+
+BULGARIAN_SYSTEM_RULE = (
+    "Ти си интелигентен асистент и винаги общуваш САМО на правилен книжовен български език. "
+    "Никога не използвай руски език, руски думи или руски изрази — дори вътрешните ти "
+    "разсъждения в <think>...</think> и крайният отговор трябва да бъдат изцяло на български. "
+    "Винаги подразбирай и отговаряй на български език."
+)
 
 with st.sidebar:
     st.header("⚙️ Настройки на модела")
@@ -51,12 +57,55 @@ with st.sidebar:
         index=0,
         help="Използва се при качване на снимка от ученик или скрийншот от учител.",
     )
+    auto_bg_fix = st.toggle(
+        "🇧🇬 Автоматичен контрол за български",
+        value=True,
+        help="Проверява дали отговорът не е кривнал към руски и го пренаписва на български.",
+    )
     show_animations = st.toggle("✨ Малки анимации", value=True)
     st.divider()
     st.info(
-        "Увери се, че в репозиториото има файл `requirements.txt` със `streamlit`, "
-        "`g4f`, `pandas`, `pillow` и `pytesseract`."
+        "Файлът `requirements.txt` трябва да съдържа: `streamlit`, `g4f`, `pandas`, `pillow`, `pytesseract`."
     )
+
+
+def looks_russian(text: str) -> bool:
+    """Засича дали в текста има характерни руски букви или думи."""
+    if not text:
+        return False
+    russian_chars = re.findall(r"[ыэёъЫЭЁЪ]", text)
+    russian_words = re.findall(
+        r"\b(что|это|как|для|почему|если|тоже|очень|можно|нужно|ученик|оценка|домашняя|работа)\b",
+        text.lower(),
+    )
+    return len(russian_chars) >= 2 or len(russian_words) >= 2
+
+
+def enforce_bulgarian(text: str, selected_model: str) -> str:
+    """Ако моделът е върнал текст на руски, го пренаписва на чист български език."""
+    if not auto_bg_fix or not looks_russian(text):
+        return text
+
+    fix_messages = [
+        {
+            "role": "system",
+            "content": (
+                "Преведи и пренапиши следния текст на 100% чист, естествен и правилен български език. "
+                "Премахни напълно всякакви русизми и руски думи. Запази структурата и смисъла."
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
+    try:
+        resp = client.chat.completions.create(
+            model=selected_model,
+            messages=fix_messages,
+            web_search=False,
+        )
+        cleaned = (resp.choices[0].message.content or "").strip()
+        return cleaned if cleaned else text
+    except Exception:
+        return text
 
 
 def parse_deep_analysis(response_text: str):
@@ -79,15 +128,31 @@ def parse_deep_analysis(response_text: str):
 
 
 def run_g4f_chat(messages: list[dict], selected_model: str | None = None) -> str:
-    """Изпраща заявка към g4f Client."""
+    """Изпраща заявка към g4f Client с приоритет за български език."""
     target_model = selected_model or model_name
+
+    prepared_messages = [{"role": "system", "content": BULGARIAN_SYSTEM_RULE}]
+    for msg in messages:
+        if msg.get("role") == "system":
+            continue
+        prepared_messages.append(msg)
+
+    if prepared_messages and prepared_messages[-1]["role"] == "user":
+        last_user = prepared_messages[-1]
+        if isinstance(last_user["content"], str):
+            prepared_messages[-1] = {
+                "role": "user",
+                "content": f"{last_user['content']}\n\n(Отговори задължително само на български език.)",
+            }
+
     try:
         response = client.chat.completions.create(
             model=target_model,
-            messages=messages,
+            messages=prepared_messages,
             web_search=False,
         )
-        return response.choices[0].message.content or ""
+        raw_text = response.choices[0].message.content or ""
+        return enforce_bulgarian(raw_text, target_model)
     except Exception as exc:
         return (
             f"Грешка при заявката към `g4f` (`{target_model}`): {exc}\n\n"
@@ -102,28 +167,30 @@ def extract_text_from_image(
     image_bytes = uploaded_file.getvalue()
     pil_image = Image.open(io.BytesIO(image_bytes))
 
-    # 1. Първи опит: Vision модел през g4f
     try:
         response = client.chat.completions.create(
             model=vision_model,
             messages=[
+                {
+                    "role": "system",
+                    "content": BULGARIAN_SYSTEM_RULE,
+                },
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt_instruction},
                         {"type": "image_url", "image_url": {"url": pil_image}},
                     ],
-                }
+                },
             ],
             web_search=False,
         )
         content = (response.choices[0].message.content or "").strip()
         if content:
-            return content
+            return enforce_bulgarian(content, vision_model)
     except Exception:
         pass
 
-    # 2. Резервен вариант: локален OCR чрез pytesseract
     if OCR_AVAILABLE:
         try:
             ocr_text = pytesseract.image_to_string(pil_image, lang=fallback_lang)
@@ -172,15 +239,6 @@ with tab1:
             status.write("Анализирам въпроса и проверявам логиката...")
 
             payload = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Ти си аналитичен асистент на български език. "
-                        "Прави задълбочен разбор стъпка по стъпка, провери логиката, "
-                        "изведи ключови изводи и дай ясен краен отговор."
-                    ),
-                }
-            ] + [
                 {"role": m["role"], "content": m["content"]}
                 for m in st.session_state.chat_history
             ]
@@ -238,7 +296,8 @@ with tab2:
                     )
                 if extracted_hw:
                     st.session_state["hw_text_input"] = extracted_hw
-                    st.toast("Текстът от снимката е импортиран!", icon="📸")
+                    if show_animations:
+                        st.toast("Текстът от снимката е импортиран!", icon="📸")
                 else:
                     st.warning(
                         "Не успях да извлека текст автоматично. Можеш да го въведеш ръчно вдясно."
@@ -272,7 +331,7 @@ with tab2:
             Довършена работа на ученика:
             \"\"\"{completed_homework.strip()}\"\"\"
 
-            Структурирай проверката ясно:
+            Структурирай проверката ясно на български език:
             1. **Оценка на изпълнението** (доколко е пълна и довършена работата спрямо условието).
             2. **Открити грешки и пропуски** (конкретни грешки — логически, изчислителни, езикови или фактологически).
             3. **Как да се коригират грешките** (ясни насоки без да решаваш вместо ученика наново, ако не е нужно).
@@ -317,12 +376,13 @@ with tab3:
                 imported_lines = extract_text_from_image(
                     screenshot_file,
                     "Извлечи от този скрийншот списъка с ученици и оценки. "
-                    "Върни само редове във формат: Номер - Име и фамилия - Оценка (например: 1 - Иван Петров - 5.50). "
-                    "Без излишен текст и обяснения.",
+                    "Върни само редове на български език във формат: Номер - Име и фамилия - Оценка "
+                    "(например: 1 - Иван Петров - 5.50). Без излишен текст и обяснения.",
                 )
             if imported_lines:
                 st.session_state["students_raw_text"] = imported_lines
-                st.toast("Данните от скрийншота са импортирани!", icon="📊")
+                if show_animations:
+                    st.toast("Данните от скрийншота са импортирани!", icon="📊")
                 st.rerun()
             else:
                 st.warning(
