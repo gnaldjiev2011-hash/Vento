@@ -42,8 +42,32 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🎓 Училищен AI Асистент")
-st.caption("Deep Analysis • Проверка на домашни • Директно четене на снимки")
+st.markdown(
+    """
+<style>
+.hero{padding:1.5rem 1.75rem;border-radius:20px;margin-bottom:1.2rem;
+  background:linear-gradient(135deg,#4f46e5 0%,#7c3aed 55%,#db2777 100%);color:#fff;
+  box-shadow:0 10px 30px rgba(79,70,229,.25)}
+.hero h1{margin:0;padding:0;font-size:2.1rem;color:#fff}
+.hero p{margin:.35rem 0 .6rem;opacity:.92;font-size:1.05rem}
+.chip{display:inline-block;padding:.22rem .7rem;margin:.2rem .3rem 0 0;border-radius:999px;
+  font-size:.82rem;background:rgba(255,255,255,.2)}
+.pill{padding:.55rem .8rem;border-radius:12px;font-size:.9rem;margin-bottom:.6rem}
+.pill.ok{background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.4)}
+.pill.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.45)}
+.welcome{padding:1rem 1.2rem;border-radius:14px;border:1px dashed rgba(124,58,237,.45);
+  background:rgba(124,58,237,.06);margin-bottom:1rem}
+div[data-testid="stTabs"] button p{font-size:1.02rem;font-weight:600}
+</style>
+<div class="hero">
+  <h1>🎓 Училищен AI Асистент</h1>
+  <p>Отговаря на въпроси, проверява домашни и подрежда оценки — на чист български.</p>
+  <span class="chip">🧠 Deep Analysis</span><span class="chip">📸 Чете снимки</span>
+  <span class="chip">📊 Подрежда оценки</span><span class="chip">🇧🇬 Само български</span>
+</div>
+""",
+    unsafe_allow_html=True,
+)
 
 if not (HF_AVAILABLE or G4F_AVAILABLE):
     st.error(
@@ -64,10 +88,31 @@ def get_secret(name: str) -> str | None:
     return os.environ.get(name)
 
 
-# ПОПРАВКА: Hugging Face вече изисква безплатен токен (HF_TOKEN).
-HF_TOKEN = get_secret("HF_TOKEN")
-hf_client = InferenceClient(token=HF_TOKEN) if HF_AVAILABLE else None
+for key, default in (
+    ("chat_history", []),
+    ("hw_result", None),
+    ("shot_result", None),
+    ("sorted_df", None),
+):
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+HF_SECRET = get_secret("HF_TOKEN")
 g4f_client = G4FClient() if G4F_AVAILABLE else None
+
+MODEL_LABELS = {
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": "🧠 DeepSeek R1 — мисли на глас",
+    "Qwen/Qwen2.5-72B-Instruct": "⚡ Qwen 2.5 — бърз и точен",
+    "deepseek-r1": "🧠 DeepSeek R1 (безплатен сървър)",
+    "gpt-4o": "💬 GPT-4o (безплатен сървър)",
+    "gpt-4.1": "💬 GPT-4.1 (безплатен сървър)",
+    "Qwen/Qwen2.5-VL-7B-Instruct": "👁️ Qwen Vision (Hugging Face)",
+    "auto": "🎲 Автоматичен избор",
+}
+
+
+def label(model: str) -> str:
+    return MODEL_LABELS.get(model, model)
 
 BULGARIAN_SYSTEM_RULE = (
     "Ти си интелигентен училищен асистент и винаги общуваш САМО на правилен книжовен български език. "
@@ -109,55 +154,84 @@ def show_error_log() -> None:
 # СТРАНИЧНО МЕНЮ (SIDEBAR)
 # =========================================================
 with st.sidebar:
-    st.header("⚙️ Настройки на модела")
-    engine_mode = st.selectbox(
-        "Основен метод (без API ключ):",
-        [
-            "Автоматичен (HF + g4f + резерв)",
-            "Hugging Face Inference",
-            "g4f (gpt4free)",
-        ],
-        index=0,
-    )
+    st.markdown("### 🔌 Връзка")
+    hf_token = HF_SECRET
+    if HF_AVAILABLE and not hf_token:
+        typed_token = st.text_input(
+            "🔑 Hugging Face токен (по избор)",
+            type="password",
+            placeholder="hf_...",
+            help="Пази се само докато страницата е отворена. За постоянно го сложи в Secrets.",
+        )
+        hf_token = typed_token.strip() or None
+
+    if hf_token:
+        st.markdown('<div class="pill ok">🟢 Hugging Face е свързан</div>', unsafe_allow_html=True)
+    elif G4F_AVAILABLE:
+        st.markdown(
+            '<div class="pill warn">🟡 Работи през безплатните сървъри. '
+            "С токен ще е по-стабилно.</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="pill warn">🟠 Нужен е Hugging Face токен, за да работи AI-то.</div>',
+            unsafe_allow_html=True,
+        )
+
+    if not hf_token:
+        with st.expander("Как да взема токен? (2 минути)"):
+            st.markdown(
+                "1. Влез в **huggingface.co** (регистрацията е безплатна).\n"
+                "2. Отвори **Settings → Access Tokens → Create new token**, тип **Read**.\n"
+                "3. Копирай токена (започва с `hf_`) и го постави в полето отгоре.\n\n"
+                "**За да не го въвеждаш всеки път:** Streamlit Cloud → твоето приложение → "
+                "**⋮ → Settings → Secrets** и напиши:\n"
+                "```toml\nHF_TOKEN = \"hf_твоят_токен\"\n```"
+            )
+
+    st.markdown("### 🤖 Модели")
     model_name = st.selectbox(
-        "Текстов / Deep Analysis модел:",
-        [
-            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-            "Qwen/Qwen2.5-72B-Instruct",
-            "deepseek-r1",
-            "gpt-4o",
-            "auto",
-        ],
-        index=0,
-        help="При автоматичен режим системата сама превключва при грешка или лимит.",
+        "За чат и проверка на текст",
+        list(MODEL_LABELS)[:4] + ["auto"],
+        format_func=label,
     )
     vision_model = st.selectbox(
-        "Модел за директно четене на снимки:",
+        "За четене на снимки",
         ["gpt-4o", "gpt-4.1", "Qwen/Qwen2.5-VL-7B-Instruct", "auto"],
-        index=0,
+        format_func=label,
     )
-    auto_bg_fix = st.toggle(
-        "🇧🇬 Автоматичен контрол за български",
-        value=True,
-        help="Проверява дали отговорът не е кривнал към руски и го пренаписва на български.",
-    )
-    show_animations = st.toggle("✨ Малки анимации", value=True)
-    st.divider()
-    if HF_AVAILABLE and not HF_TOKEN:
-        st.warning(
-            "Няма зададен `HF_TOKEN`. Hugging Face най-вероятно ще отказва заявки. "
-            "Направи безплатен токен на huggingface.co → Settings → Access Tokens и го сложи "
-            "в Streamlit Cloud → App settings → Secrets като `HF_TOKEN = \"...\"`."
-        )
-    st.info("Чете качените снимки и скрийншотове директно без извличане на текст.")
-    st.caption(
-        "🔒 Внимание: текстовете и снимките се изпращат към външни AI сървъри. "
-        "Не качвай лични данни на ученици, ако не е необходимо. "
-        "Подреждането от текст (раздел 3) работи изцяло локално, без AI."
-    )
-    if st.button("🗑️ Изчисти чата"):
-        st.session_state.chat_history = []
 
+    with st.expander("⚙️ Разширени настройки"):
+        engine_mode = st.selectbox(
+            "Кой сървър да се пробва първо:",
+            [
+                "Автоматичен (HF + g4f + резерв)",
+                "Hugging Face Inference",
+                "g4f (gpt4free)",
+            ],
+        )
+        auto_bg_fix = st.toggle(
+            "🇧🇬 Автоматичен контрол за български",
+            value=True,
+            help="Ако отговорът кривне към руски, го пренаписва на български.",
+        )
+        show_animations = st.toggle("✨ Малки анимации", value=True)
+
+    st.divider()
+    if st.button("🗑️ Изчисти чата", width="stretch"):
+        st.session_state.chat_history = []
+    st.caption(
+        "🔒 Текстовете и снимките се изпращат към външни AI сървъри — не качвай излишни лични данни. "
+        "Подреждането от текст работи изцяло локално."
+    )
+
+hf_client = InferenceClient(token=hf_token) if HF_AVAILABLE else None
+
+
+def hf_usable() -> bool:
+    """Без токен Hugging Face почти винаги отказва — пропускаме го, ако има друг сървър."""
+    return hf_client is not None and (bool(hf_token) or g4f_client is None)
 
 # =========================================================
 # ПОМОЩНИ ФУНКЦИИ ЗА ПРОВЕРКА, ЕЗИК И DEEP ANALYSIS
@@ -271,7 +345,7 @@ def image_to_jpeg(uploaded_file, max_side: int = 1600) -> bytes:
 # =========================================================
 def _call_hf(prepared_messages: list[dict], preferred_model: str) -> str:
     """Изпраща заявка към Hugging Face InferenceClient."""
-    if not hf_client:
+    if not hf_usable():
         return ""
     hf_models = [
         preferred_model if "/" in preferred_model else "Qwen/Qwen2.5-72B-Instruct",
@@ -411,7 +485,7 @@ def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
     text_part = f"{prompt_instruction}\n\n{BG_NOTE}"
 
     def try_hf() -> str:
-        if not hf_client:
+        if not hf_usable():
             return ""
         hf_vision = [
             vision_model if "/" in vision_model else "Qwen/Qwen2.5-VL-7B-Instruct",
@@ -534,15 +608,6 @@ def parse_students_from_text(raw_text: str) -> pd.DataFrame:
 # =========================================================
 # ОСНОВНИ РАЗДЕЛИ (TABS)
 # =========================================================
-for key, default in (
-    ("chat_history", []),
-    ("hw_result", None),
-    ("shot_result", None),
-    ("sorted_df", None),
-):
-    if key not in st.session_state:
-        st.session_state[key] = default
-
 tab1, tab2, tab3 = st.tabs(
     [
         "🧠 Deep Analysis Чатбот",
@@ -556,6 +621,14 @@ tab1, tab2, tab3 = st.tabs(
 # =========================================================
 with tab1:
     st.subheader("Чатбот за задълбочен анализ (Deep Analysis)")
+    if not st.session_state.chat_history:
+        st.markdown(
+            '<div class="welcome">👋 <b>Здрасти!</b> Питай ме каквото искаш за училище. Например:<br>'
+            "• <i>Обясни ми фотосинтезата с прости думи</i><br>"
+            "• <i>Реши стъпка по стъпка: 3x + 7 = 22</i><br>"
+            "• <i>Какви са причините за Освобождението на България?</i></div>",
+            unsafe_allow_html=True,
+        )
 
     for item in st.session_state.chat_history:
         with st.chat_message(item["role"]):
@@ -771,4 +844,3 @@ with tab3:
         with col3:
             st.markdown("### 🔢 По номер на ученика")
             st.dataframe(df.sort_values(by="Номер"), hide_index=True, width="stretch")
-            st.info("Няма валидни данни за подреждане.")
