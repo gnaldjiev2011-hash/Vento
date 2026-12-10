@@ -2,6 +2,9 @@ import base64
 import io
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 
 import pandas as pd
 import streamlit as st
@@ -217,6 +220,14 @@ with st.sidebar:
             help="Ако отговорът кривне към руски, го пренаписва на български.",
         )
         show_animations = st.toggle("✨ Малки анимации", value=True)
+        time_limit = st.slider(
+            "⏱️ Максимално време за мислене (секунди)",
+            min_value=30,
+            max_value=120,
+            value=120,
+            step=10,
+            help="Ако AI-то не отговори за това време, спира и ти казва.",
+        )
 
     st.divider()
     if st.button("🗑️ Изчисти чата", width="stretch"):
@@ -226,7 +237,53 @@ with st.sidebar:
         "Подреждането от текст работи изцяло локално."
     )
 
-hf_client = InferenceClient(token=hf_token) if HF_AVAILABLE else None
+hf_client = InferenceClient(token=hf_token, timeout=time_limit) if HF_AVAILABLE else None
+
+
+# =========================================================
+# ЛИМИТ НА ВРЕМЕТО: AI-то има най-много time_limit секунди общо
+# =========================================================
+_DEADLINE = {"end": 0.0, "timed_out": False}
+
+
+def start_timer() -> None:
+    _DEADLINE["end"] = time.monotonic() + time_limit
+    _DEADLINE["timed_out"] = False
+
+
+def time_left() -> float:
+    return _DEADLINE["end"] - time.monotonic()
+
+
+def time_up() -> bool:
+    if time_left() <= 1:
+        _DEADLINE["timed_out"] = True
+        return True
+    return False
+
+
+def timed(fn, *args, **kwargs):
+    """Пуска заявката отделно и я спира, ако мине крайният срок."""
+    left = time_left()
+    if left <= 1:
+        _DEADLINE["timed_out"] = True
+        raise TimeoutError("времето изтече")
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn, *args, **kwargs)
+    executor.shutdown(wait=False)  # не чакаме бавния сървър
+    try:
+        return future.result(timeout=left)
+    except FuturesTimeout:
+        _DEADLINE["timed_out"] = True
+        raise TimeoutError(f"няма отговор за {time_limit} сек") from None
+
+
+def timeout_message() -> str:
+    return (
+        f"⏱️ AI-то мисли повече от {time_limit} секунди, затова го спрях.\n\n"
+        "**Какво да пробваш:** избери по-бърз модел от менюто вляво "
+        "(например „⚡ Qwen 2.5 — бърз и точен“), съкрати въпроса или опитай пак след малко."
+    )
 
 
 def hf_usable() -> bool:
@@ -354,8 +411,10 @@ def _call_hf(prepared_messages: list[dict], preferred_model: str) -> str:
         "meta-llama/Llama-3.3-70B-Instruct",
     ]
     for m in dict.fromkeys(hf_models):
+        if time_up():
+            break
         try:
-            completion = hf_client.chat.completions.create(
+            completion = timed(hf_client.chat.completions.create, 
                 model=m,
                 messages=prepared_messages,
                 max_tokens=2500,  # R1 моделите харчат много за мислене
@@ -382,8 +441,10 @@ def _call_g4f(prepared_messages: list[dict], preferred_model: str) -> str:
         "auto",
     ]
     for m in dict.fromkeys(g4f_models):
+        if time_up():
+            break
         try:
-            response = g4f_client.chat.completions.create(
+            response = timed(g4f_client.chat.completions.create, 
                 model=m,
                 messages=prepared_messages,
                 web_search=False,
@@ -427,7 +488,7 @@ def _call_text(prepared: list[dict], target_model: str) -> str:
 
 def enforce_bulgarian(text: str) -> str:
     """Ако отговорът е с руски признаци, го пренаписва на български."""
-    if not auto_bg_fix or not looks_russian(text):
+    if not auto_bg_fix or not looks_russian(text) or time_left() < 15:
         return text
     fix_msgs = [
         {
@@ -461,11 +522,14 @@ NO_ANSWER_MSG = (
 
 def ask_assistant(messages: list[dict], selected_model: str | None = None, allow_web_fallback: bool = False) -> str:
     """Текстови отговори с резервни доставчици."""
+    start_timer()
     target_model = selected_model or model_name
     prepared = _prepare_messages(messages)
     result = _call_text(prepared, target_model)
 
     # ПОПРАВКА: уеб резултати вече не се показват като „проверка на домашно“.
+    if not result and _DEADLINE["timed_out"]:
+        return timeout_message()
     if not result and allow_web_fallback:
         last = messages[-1].get("content", "") if messages else ""
         result = _call_ddg_fallback(last if isinstance(last, str) else "")
@@ -475,6 +539,7 @@ def ask_assistant(messages: list[dict], selected_model: str | None = None, allow
 
 def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
     """Изпраща снимката към модел, който вижда изображения."""
+    start_timer()
     try:
         jpeg_bytes = image_to_jpeg(uploaded_file)
     except (UnidentifiedImageError, OSError) as e:
@@ -502,8 +567,10 @@ def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
             },
         ]
         for vm in dict.fromkeys(hf_vision):
+            if time_up():
+                break
             try:
-                completion = hf_client.chat.completions.create(
+                completion = timed(hf_client.chat.completions.create, 
                     model=vm, messages=msgs, max_tokens=2500, temperature=0.2
                 )
                 content = (completion.choices[0].message.content or "").strip()
@@ -528,13 +595,15 @@ def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
             {"role": "user", "content": text_part},
         ]
         for vm in dict.fromkeys(g4f_vision):
+            if time_up():
+                break
             # g4f приема снимката като отделен параметър, не вътре в текста.
             for image_kwargs in (
                 {"images": [[jpeg_bytes, "homework.jpg"]]},
                 {"image": jpeg_bytes, "image_name": "homework.jpg"},
             ):
                 try:
-                    response = g4f_client.chat.completions.create(
+                    response = timed(g4f_client.chat.completions.create, 
                         model=vm, messages=msgs, web_search=False, **image_kwargs
                     )
                     content = (response.choices[0].message.content or "").strip()
@@ -557,6 +626,8 @@ def read_image_directly(uploaded_file, prompt_instruction: str) -> str:
         result = attempt()
         if result:
             return result
+    if _DEADLINE["timed_out"]:
+        return timeout_message()
 
     return (
         "Не успях да прочета снимката в момента (сървърите за изображения върнаха грешка или лимит). "
